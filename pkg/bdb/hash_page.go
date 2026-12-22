@@ -32,6 +32,12 @@ func ParseHashPage(data []byte, swapped bool) (*HashPage, error) {
 }
 
 func HashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pageSize uint32, swapped bool) ([]byte, error) {
+	return hashPageValueContent(db, pageData, hashPageIndex, pageSize, swapped, make(map[uint32]bool))
+}
+
+// hashPageValueContent is HashPageValueContent for a value whose overflow pages
+// are not in used. It adds them.
+func hashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pageSize uint32, swapped bool, used map[uint32]bool) ([]byte, error) {
 	// the first byte is the page type, so we can peek at it first before parsing further...
 	valuePageType := pageData[hashPageIndex]
 
@@ -40,7 +46,10 @@ func HashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pa
 		return nil, xerrors.Errorf("only HOFFPAGE types supported (%+v)", valuePageType)
 	}
 
-	hashOffPageEntryBuff := pageData[hashPageIndex : hashPageIndex+HashOffPageSize]
+	if int(hashPageIndex)+HashOffPageSize > len(pageData) {
+		return nil, xerrors.Errorf("value at offset %d is cut by the end of the page", hashPageIndex)
+	}
+	hashOffPageEntryBuff := pageData[hashPageIndex:]
 
 	entry, err := ParseHashOffPageEntry(hashOffPageEntryBuff, swapped)
 	if err != nil {
@@ -50,9 +59,13 @@ func HashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pa
 	var hashValue []byte
 
 	for currentPageNo := entry.PageNo; currentPageNo != 0; {
-		pageStart := pageSize * currentPageNo
+		if used[currentPageNo] {
+			return nil, xerrors.Errorf("overflow page=%d is used twice", currentPageNo)
+		}
+		used[currentPageNo] = true
+		pageStart := int64(pageSize) * int64(currentPageNo)
 
-		_, err := db.Seek(int64(pageStart), io.SeekStart)
+		_, err := db.Seek(pageStart, io.SeekStart)
 		if err != nil {
 			return nil, xerrors.Errorf("failed to seek to HashPageValueContent (page=%d): %w", currentPageNo, err)
 		}
@@ -67,13 +80,17 @@ func HashPageValueContent(db *os.File, pageData []byte, hashPageIndex uint16, pa
 			return nil, xerrors.Errorf("failed to parse page=%d: %w", currentPageNo, err)
 		}
 		if currentPage.PageType != OverflowPageType {
-			continue
+			return nil, xerrors.Errorf("unexpected type of overflow page=%d: %+v", currentPageNo, currentPage.PageType)
 		}
 
 		var hashValueBytes []byte
 		if currentPage.NextPageNo == 0 {
 			// this is the last page, the whole page contains content
-			hashValueBytes = currentPageBuff[PageHeaderSize : PageHeaderSize+currentPage.FreeAreaOffset]
+			end := PageHeaderSize + int(currentPage.FreeAreaOffset)
+			if end > len(currentPageBuff) {
+				return nil, xerrors.Errorf("content of page=%d ends past the page: %d>%d", currentPageNo, end, len(currentPageBuff))
+			}
+			hashValueBytes = currentPageBuff[PageHeaderSize:end]
 		} else {
 			hashValueBytes = currentPageBuff[PageHeaderSize:]
 		}
@@ -94,8 +111,11 @@ func HashPageValueIndexes(data []byte, entries uint16, swapped bool) ([]uint16, 
 	}
 
 	// Every entry is a 2-byte offset that points somewhere in the current database page.
-	hashIndexSize := entries * HashIndexEntrySize
-	hashIndexData := data[PageHeaderSize : PageHeaderSize+hashIndexSize]
+	hashIndexEnd := PageHeaderSize + int(entries)*HashIndexEntrySize
+	if hashIndexEnd > len(data) {
+		return nil, xerrors.Errorf("invalid hash index: %d entries end past the page", entries)
+	}
+	hashIndexData := data[PageHeaderSize:hashIndexEnd]
 
 	// data is stored in key-value pairs (https://github.com/berkeleydb/libdb/blob/5b7b02ae052442626af54c176335b67ecc613a30/src/dbinc/db_page.h#L591)
 	// skip over keys and only keep values
@@ -103,6 +123,9 @@ func HashPageValueIndexes(data []byte, entries uint16, swapped bool) ([]uint16, 
 	for idx := range hashIndexData {
 		if (idx-HashIndexEntrySize)%keyValuePairSize == 0 {
 			value := order.Uint16(hashIndexData[idx : idx+2])
+			if int(value) >= len(data) {
+				return nil, xerrors.Errorf("invalid hash index: value at offset %d past the page", value)
+			}
 			hashIndexValues = append(hashIndexValues, value)
 		}
 	}
