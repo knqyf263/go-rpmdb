@@ -22,10 +22,12 @@ SOFTWARE.
 package ndb
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"unsafe"
 
 	dbi "github.com/knqyf263/go-rpmdb/pkg/db"
@@ -136,6 +138,47 @@ func (db *RpmNDB) Close() error {
 	return db.file.Close()
 }
 
+const (
+	blockSize    = 16
+	blobTailSize = 12
+
+	// maxBlobLen is the longest header that rpm reads.
+	maxBlobLen = 256 << 20
+)
+
+// blobBlocks returns the number of blocks that a blob of n bytes takes, with
+// its header and its tail.
+func blobBlocks(n uint32) uint64 {
+	return (blockSize + uint64(n) + blobTailSize + blockSize - 1) / blockSize
+}
+
+// checkBlocks returns an error if two blobs share a block, or if one ends past
+// the file.
+func (db *RpmNDB) checkBlocks() error {
+	info, err := db.file.Stat()
+	if err != nil {
+		return err
+	}
+	var used []ndbSlotEntry
+	for _, slot := range db.slots {
+		if slot.PkgIndex != 0 {
+			used = append(used, slot)
+		}
+	}
+	slices.SortFunc(used, func(a, b ndbSlotEntry) int { return cmp.Compare(a.BlkOffset, b.BlkOffset) })
+	end := uint64(0)
+	for _, slot := range used {
+		if uint64(slot.BlkOffset) < end {
+			return xerrors.Errorf("the NDB blob for pkg %d overlaps another", slot.PkgIndex)
+		}
+		end = uint64(slot.BlkOffset) + uint64(slot.BlkCount)
+		if end > uint64(info.Size())/blockSize {
+			return xerrors.Errorf("the NDB blob for pkg %d ends past the file", slot.PkgIndex)
+		}
+	}
+	return nil
+}
+
 func (db *RpmNDB) Read() <-chan dbi.Entry {
 	entries := make(chan dbi.Entry)
 
@@ -143,6 +186,13 @@ func (db *RpmNDB) Read() <-chan dbi.Entry {
 		defer close(entries)
 
 		const NDB_BlobHeaderSize = int64(unsafe.Sizeof(ndbBlobHeader{}))
+
+		if err := db.checkBlocks(); err != nil {
+			entries <- dbi.Entry{
+				Err: err,
+			}
+			return
+		}
 
 		for _, slot := range db.slots {
 			const NDB_SlotMagic = 'S' | 'l'<<8 | 'o'<<16 | 't'<<24
@@ -180,20 +230,30 @@ func (db *RpmNDB) Read() <-chan dbi.Entry {
 				entries <- dbi.Entry{
 					Err: xerrors.Errorf("unexpected NDB blob Magic for pkg %d: %x", slot.PkgIndex, blobHeaderBuff.BlobMagic),
 				}
+				return
 			}
 			if blobHeaderBuff.PkgIndex != slot.PkgIndex {
 				entries <- dbi.Entry{
 					Err: xerrors.Errorf("failed to find NDB blob for pkg %d", slot.PkgIndex),
 				}
+				return
 			}
-			// ### check that BlkCnt == (BLOBHEAD_SIZE + bloblen + BLOBTAIL_SIZE + PKGDB_BLK_SIZE - 1) / PKGDB_BLK_SIZE)
+			if blobBlocks(blobHeaderBuff.BlobLen) != uint64(slot.BlkCount) || blobHeaderBuff.BlobLen > maxBlobLen {
+				entries <- dbi.Entry{
+					Err: xerrors.Errorf("unexpected length of the NDB blob for pkg %d: %d in %d blocks", slot.PkgIndex, blobHeaderBuff.BlobLen, slot.BlkCount),
+				}
+				return
+			}
 
 			// Read Blob Content
 			BlobEntry := make([]byte, blobHeaderBuff.BlobLen)
-			_, err = db.file.Read(BlobEntry)
+			_, err = io.ReadFull(db.file, BlobEntry)
 			entries <- dbi.Entry{
 				Value: BlobEntry,
 				Err:   err,
+			}
+			if err != nil {
+				return
 			}
 		}
 	}()
