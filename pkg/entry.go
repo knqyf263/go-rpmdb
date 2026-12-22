@@ -16,6 +16,9 @@ const (
 
 	// ref. https://github.com/rpm-software-management/rpm/blob/rpm-4.14.3-release/lib/header.c#L113
 	headerMaxbytes = 256 * 1024 * 1024
+
+	// ref. https://github.com/rpm-software-management/rpm/blob/rpm-4.14.3-release/lib/header.c#L128
+	headerMaxTags = 0xffff
 )
 
 var (
@@ -80,7 +83,6 @@ type hdrblob struct {
 	peList    []entryInfo
 	il        int32
 	dl        int32
-	pvlen     int32
 	dataStart int32
 	dataEnd   int32
 	regionTag int32
@@ -113,8 +115,14 @@ func hdrblobInit(data []byte) (*hdrblob, error) {
 	if err = binary.Read(reader, binary.BigEndian, &blob.dl); err != nil {
 		return nil, xerrors.Errorf("invalid data length: %w", err)
 	}
+	size := 8 + 16*int64(blob.il) + int64(blob.dl)
+	if blob.dl < 0 || size > int64(len(data)) || size >= headerMaxbytes {
+		return nil, xerrors.Errorf("blob size(%d) BAD, 8 + 16 * il(%d) + dl(%d)", len(data), blob.il, blob.dl)
+	}
+	if blob.il > headerMaxTags {
+		return nil, xerrors.Errorf("hdr tags: BAD, no. of tags(%d) out of range", blob.il)
+	}
 	blob.dataStart = int32(unsafe.Sizeof(blob.il)) + int32(unsafe.Sizeof(blob.dl)) + blob.il*int32(unsafe.Sizeof(entryInfo{}))
-	blob.pvlen = int32(unsafe.Sizeof(blob.il)) + int32(unsafe.Sizeof(blob.dl)) + blob.il*int32(unsafe.Sizeof(entryInfo{})) + blob.dl
 	blob.dataEnd = blob.dataStart + blob.dl
 
 	if blob.il < 1 {
@@ -131,9 +139,6 @@ func hdrblobInit(data []byte) (*hdrblob, error) {
 			return nil, xerrors.Errorf("failed to read entry info: %w", err)
 		}
 		blob.peList[i] = pe
-	}
-	if blob.pvlen >= headerMaxbytes {
-		return nil, xerrors.Errorf("blob size(%d) BAD, 8 + 16 * il(%d) + dl(%d)", blob.pvlen, blob.il, blob.dl)
 	}
 
 	if err := hdrblobVerifyRegion(&blob, data); err != nil {
@@ -164,6 +169,9 @@ func hdrblobImport(blob hdrblob, data []byte) ([]indexEntry, error) {
 		ril := blob.ril
 		if entry.Offset == 0 {
 			ril = blob.il
+		}
+		if ril < 1 {
+			return nil, xerrors.New("invalid region length")
 		}
 
 		// ref. https://github.com/rpm-software-management/rpm/blob/rpm-4.14.3-release/lib/header.c#L917
@@ -239,7 +247,7 @@ func hdrblobVerifyInfo(blob *hdrblob, data []byte) error {
 		}
 
 		length := dataLength(data, info.Type, info.Count, blob.dataStart+info.Offset, blob.dataEnd)
-		end := info.Offset + int32(length)
+		end = info.Offset + int32(length)
 		if hdrchkRange(blob.dl, end) || length <= 0 {
 			return xerrors.Errorf("invalid data length info: %+v", info)
 		}
@@ -413,7 +421,11 @@ func strtaglen(data []byte, count uint32, start, dataEnd int32) int {
 		if offset > int32(len(data)) {
 			return -1
 		}
-		length += bytes.IndexByte(data[offset:dataEnd], byte(0x00)) + 1
+		i := bytes.IndexByte(data[offset:dataEnd], byte(0x00))
+		if i < 0 {
+			break
+		}
+		length += i + 1
 	}
 	return length
 }
