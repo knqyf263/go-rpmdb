@@ -409,6 +409,11 @@ func parseStringArray(data []byte) []string {
 	return strings.Split(string(bytes.TrimRight(data, "\x00")), "\x00")
 }
 
+// maxDirBytes bounds the bytes that directories take in the paths of the files of
+// a package. The largest package of 17 real databases, kernel-debug-devel, takes
+// 1.1 MB.
+const maxDirBytes = 128 << 20
+
 func (p *PackageInfo) InstalledFileNames() ([]string, error) {
 	if p == nil || len(p.DirNames) == 0 || len(p.DirIndexes) == 0 || len(p.BaseNames) == 0 {
 		return nil, nil
@@ -419,13 +424,19 @@ func (p *PackageInfo) InstalledFileNames() ([]string, error) {
 		return nil, xerrors.Errorf("invalid rpm %s", p.Name)
 	}
 
-	var filePaths []string
-	for i, baseName := range p.BaseNames {
-		idx := p.DirIndexes[i]
+	var size int
+	for _, idx := range p.DirIndexes {
 		if idx < 0 || len(p.DirNames) <= int(idx) {
 			return nil, xerrors.Errorf("invalid rpm %s", p.Name)
 		}
-		dir := p.DirNames[idx]
+		if size += len(p.DirNames[idx]); size > maxDirBytes {
+			return nil, xerrors.Errorf("the directories of rpm %s take more than %d bytes", p.Name, maxDirBytes)
+		}
+	}
+
+	var filePaths []string
+	for i, baseName := range p.BaseNames {
+		dir := p.DirNames[p.DirIndexes[i]]
 		filePaths = append(filePaths, path.Join(dir, baseName)) // should be slash-separated
 	}
 	return filePaths, nil
