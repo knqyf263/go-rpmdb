@@ -1,6 +1,7 @@
 package rpmdb
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -41,6 +42,16 @@ func TestPackageInfo_InstalledFileNames(t *testing.T) {
 				BaseNames:  []string{"a"},
 				DirIndexes: []int32{-1},
 				DirNames:   []string{"/usr/bin/"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "directories past the bound",
+			pkg: &PackageInfo{
+				Name:       "large",
+				BaseNames:  make([]string, 129),
+				DirIndexes: make([]int32, 129),
+				DirNames:   []string{strings.Repeat("d", maxDirBytes/128)},
 			},
 			wantErr: true,
 		},
