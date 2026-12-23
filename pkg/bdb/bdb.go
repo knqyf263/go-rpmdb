@@ -67,6 +67,9 @@ func (db *BerkeleyDB) Read() <-chan dbi.Entry {
 	go func() {
 		defer close(entries)
 
+		// A page holds the data of a single value, so the values fit in the file.
+		used := make(map[uint32]bool)
+
 		for pageNum := uint32(0); pageNum <= db.HashMetadata.LastPageNo; pageNum++ {
 			pageData, err := slice(db.file, int(db.HashMetadata.PageSize))
 			if err != nil {
@@ -117,12 +120,13 @@ func (db *BerkeleyDB) Read() <-chan dbi.Entry {
 				}
 
 				// Traverse the page to concatenate the data that may span multiple pages.
-				valueContent, err := HashPageValueContent(
+				valueContent, err := hashPageValueContent(
 					db.file,
 					pageData,
 					hashPageIndex,
 					db.HashMetadata.PageSize,
 					db.HashMetadata.Swapped,
+					used,
 				)
 
 				entries <- dbi.Entry{
