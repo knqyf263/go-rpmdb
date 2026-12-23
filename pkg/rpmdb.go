@@ -63,7 +63,13 @@ func (d *RpmDB) Package(name string) (*PackageInfo, error) {
 func (d *RpmDB) ListPackages() ([]*PackageInfo, error) {
 	var pkgList []*PackageInfo
 
-	for entry := range d.db.Read() {
+	entries := d.db.Read()
+	// The goroutine of Read ends once its entries are received.
+	defer func() {
+		for range entries {
+		}
+	}()
+	for entry := range entries {
 		if entry.Err != nil {
 			return nil, entry.Err
 		}

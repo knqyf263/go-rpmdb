@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	_ "github.com/glebarez/go-sqlite"
+
+	dbi "github.com/knqyf263/go-rpmdb/pkg/db"
 )
 
 var (
@@ -128,6 +130,34 @@ func TestPackageList(t *testing.T) {
 			}
 		})
 	}
+}
+
+// malformedDB is a database of n malformed headers, whose Read sets done once
+// it has sent them.
+type malformedDB struct {
+	n    int
+	done bool
+}
+
+func (db *malformedDB) Read() <-chan dbi.Entry {
+	entries := make(chan dbi.Entry)
+	go func() {
+		defer close(entries)
+		for i := 0; i < db.n; i++ {
+			entries <- dbi.Entry{}
+		}
+		db.done = true
+	}()
+	return entries
+}
+
+func (db *malformedDB) Close() error { return nil }
+
+func TestListPackagesEndsRead(t *testing.T) {
+	db := &malformedDB{n: 3}
+	_, err := (&RpmDB{db: db}).ListPackages()
+	require.Error(t, err)
+	assert.True(t, db.done, "the goroutine of Read is blocked")
 }
 
 func BenchmarkRpmDB_Package(b *testing.B) {
